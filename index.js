@@ -1,13 +1,14 @@
-require('dotenv').config();
+require("dotenv").config();
 
-const fs = require('fs');
-const path = require('path');
-const crypto = require('crypto');
-const express = require('express');
-const session = require('express-session');
-const cron = require('node-cron');
-const axios = require('axios');
-const cheerio = require('cheerio');
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+const express = require("express");
+const session = require("express-session");
+const axios = require("axios");
+const cheerio = require("cheerio");
+const cron = require("node-cron");
+
 const {
   Client,
   GatewayIntentBits,
@@ -15,366 +16,1776 @@ const {
   REST,
   Routes,
   SlashCommandBuilder,
-  PermissionFlagsBits,
   ChannelType,
+  PermissionFlagsBits,
   EmbedBuilder
-} = require('discord.js');
+} = require("discord.js");
 
-const DATA_FILE = path.join(__dirname, 'data.json');
-const START_TIME = Date.now();
-let lastError = null;
-let clientReady = false;
+const DATA_DIR = path.join(__dirname, "data");
+const LOG_DIR = path.join(__dirname, "logs");
+const DB_FILE = path.join(DATA_DIR, "db.json");
+const LOG_FILE = path.join(LOG_DIR, "bot.log");
 
-function defaultData() {
+if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+if (!fs.existsSync(LOG_DIR)) fs.mkdirSync(LOG_DIR, { recursive: true });
+
+function defaultDb() {
   return {
     settings: {
       xpChannelId: null,
-      valoNewsChannelId: null,
-      valoNewsEnabled: false,
-      lastValoUrl: null,
-      publicUrl: process.env.PUBLIC_URL || '',
-      overlayKey: crypto.randomBytes(16).toString('hex'),
-      videoEnabled: true,
-      videoDurationSeconds: 60,
-      videoAllowAdmins: true,
-      videoAllowedDomains: ['youtube.com', 'youtu.be', 'twitch.tv', 'clips.twitch.tv']
+      publicUrl: process.env.PUBLIC_URL || "",
+      weeklyResetDay: "sunday",
+      timezone: process.env.TZ || "Europe/Paris"
     },
-    members: {},
+    permissions: {
+      roles: [],
+      users: []
+    },
+    users: {},
     triggers: [],
-    triggerHits: {},
-    videoAllowedUsers: {},
-    currentVideo: null,
-    activeVoice: {},
-    logs: []
+    video: {
+      enabled: true,
+      overlayKey: crypto.randomBytes(16).toString("hex"),
+      allowedUsers: [],
+      allowedDomains: ["youtube.com", "youtu.be", "twitch.tv"],
+      durationSeconds: 120,
+      adminsCanUse: true,
+      current: null
+    },
+    valorant: {
+      enabled: false,
+      channelId: null,
+      sourceUrl: "https://playvalorant.com/fr-fr/news/",
+      lastPostedUrl: null
+    },
+    invites: {
+      cache: {},
+      joins: {}
+    },
+    logs: {
+      lastError: null
+    }
   };
 }
 
-function loadData() {
-  if (!fs.existsSync(DATA_FILE)) {
-    const d = defaultData();
-    saveData(d);
-    return d;
+function loadDb() {
+  if (!fs.existsSync(DB_FILE)) {
+    const db = defaultDb();
+    saveDb(db);
+    return db;
   }
+
   try {
-    const parsed = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
-    return deepMerge(defaultData(), parsed);
-  } catch (e) {
-    console.error('DATA_FILE invalide, recréation:', e.message);
-    const d = defaultData();
-    saveData(d);
-    return d;
+    const db = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
+    const merged = {
+      ...defaultDb(),
+      ...db,
+      settings: { ...defaultDb().settings, ...(db.settings || {}) },
+      permissions: { ...defaultDb().permissions, ...(db.permissions || {}) },
+      video: { ...defaultDb().video, ...(db.video || {}) },
+      valorant: { ...defaultDb().valorant, ...(db.valorant || {}) },
+      invites: { ...defaultDb().invites, ...(db.invites || {}) },
+      logs: { ...defaultDb().logs, ...(db.logs || {}) }
+    };
+
+    if (!merged.video.overlayKey) {
+      merged.video.overlayKey = crypto.randomBytes(16).toString("hex");
+    }
+
+    return merged;
+  } catch (error) {
+    console.error("DB cassée, création d’une nouvelle DB :", error);
+    const db = defaultDb();
+    saveDb(db);
+    return db;
   }
 }
 
-function deepMerge(base, extra) {
-  for (const [k, v] of Object.entries(extra || {})) {
-    if (v && typeof v === 'object' && !Array.isArray(v)) base[k] = deepMerge(base[k] || {}, v);
-    else base[k] = v;
-  }
-  return base;
+function saveDb(db) {
+  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
 }
 
-let data = loadData();
-function saveData(d = data) { fs.writeFileSync(DATA_FILE, JSON.stringify(d, null, 2)); }
-function nowIso() { return new Date().toISOString(); }
-function logEvent(type, payload = {}) {
-  const row = { date: nowIso(), type, ...payload };
-  data.logs.push(row);
-  if (data.logs.length > 300) data.logs = data.logs.slice(-300);
-  saveData();
-  console.log(`[${type}]`, JSON.stringify(payload));
-}
-function setError(error, context = '') {
-  lastError = { date: nowIso(), context, message: error?.message || String(error) };
-  console.error('ERREUR', context, error);
-  logEvent('ERROR', lastError);
-}
-function adminIds() { return (process.env.ADMIN_IDS || '').split(',').map(s => s.trim()).filter(Boolean); }
-function isAdmin(userId) { return adminIds().includes(String(userId)); }
-function getPublicUrl(req) {
-  return data.settings.publicUrl || process.env.PUBLIC_URL || `${req.protocol}://${req.get('host')}`;
-}
-function overlayUrl(req) { return `${getPublicUrl(req)}/overlay/video?key=${data.settings.overlayKey}`; }
-function ensureMember(user) {
-  const id = user.id || user;
-  if (!data.members[id]) {
-    data.members[id] = { id, username: user.tag || user.username || String(id), messagesWeek: 0, messagesMonth: 0, messagesTotal: 0, voiceMsWeek: 0, voiceMsMonth: 0, voiceMsTotal: 0, xpWeek: 0, xpMonth: 0, xpTotal: 0, warns: 0, lastActive: null };
+function logEvent(type, data = {}) {
+  const line = {
+    date: new Date().toISOString(),
+    type,
+    ...data
+  };
+
+  fs.appendFileSync(LOG_FILE, JSON.stringify(line) + "\n");
+
+  if (type.includes("ERROR") || type.includes("FAILED")) {
+    const db = loadDb();
+    db.logs.lastError = line;
+    saveDb(db);
   }
-  if (user.tag || user.username) data.members[id].username = user.tag || user.username;
-  return data.members[id];
+
+  console.log(`[${type}]`, data);
 }
-function addXp(user, amount, reason) {
-  const m = ensureMember(user);
-  m.xpWeek += amount; m.xpMonth += amount; m.xpTotal += amount; m.lastActive = nowIso();
-  saveData();
-  return m;
+
+function ensureUser(db, userId, username = "unknown") {
+  if (!db.users[userId]) {
+    db.users[userId] = {
+      id: userId,
+      username,
+      messages: 0,
+      weeklyMessages: 0,
+      monthlyMessages: 0,
+      xp: 0,
+      weeklyXp: 0,
+      monthlyXp: 0,
+      voiceMs: 0,
+      weeklyVoiceMs: 0,
+      monthlyVoiceMs: 0,
+      voiceJoinAt: null,
+      triggerHits: {},
+      warnings: 0,
+      invites: 0,
+      invitedBy: null,
+      lastActivity: null
+    };
+  }
+
+  db.users[userId].username = username;
+  return db.users[userId];
 }
-function fmtMs(ms) {
-  const h = Math.floor(ms / 3600000); const min = Math.floor((ms % 3600000) / 60000);
-  return `${h}h ${min}m`;
+
+function getAdminIds() {
+  return String(process.env.ADMIN_IDS || "")
+    .split(",")
+    .map(x => x.trim())
+    .filter(Boolean);
 }
-function topMembers(field, limit = 10) {
-  return Object.values(data.members).sort((a,b)=>(b[field]||0)-(a[field]||0)).slice(0, limit);
+
+function isAdmin(userId) {
+  return getAdminIds().includes(userId);
 }
-function isAllowedDomain(url) {
+
+function memberCanUse(member) {
+  if (!member) return false;
+  const db = loadDb();
+
+  if (isAdmin(member.id)) return true;
+  if (db.permissions.users.includes(member.id)) return true;
+
+  for (const roleId of db.permissions.roles) {
+    if (member.roles.cache.has(roleId)) return true;
+  }
+
+  return false;
+}
+
+function formatMs(ms) {
+  const totalSeconds = Math.floor(ms / 1000);
+  const h = Math.floor(totalSeconds / 3600);
+  const m = Math.floor((totalSeconds % 3600) / 60);
+  return `${h}h ${m}m`;
+}
+
+function getPublicUrl(req = null) {
+  const db = loadDb();
+
+  if (process.env.PUBLIC_URL) return process.env.PUBLIC_URL.replace(/\/$/, "");
+  if (db.settings.publicUrl) return db.settings.publicUrl.replace(/\/$/, "");
+
+  if (req) {
+    return `${req.protocol}://${req.get("host")}`;
+  }
+
+  return "https://police-1-production.up.railway.app";
+}
+
+function normalizeUrlDomain(url) {
   try {
-    const host = new URL(url).hostname.replace(/^www\./, '');
-    return data.settings.videoAllowedDomains.some(d => host === d || host.endsWith(`.${d}`));
-  } catch { return false; }
+    return new URL(url).hostname.replace(/^www\./, "").toLowerCase();
+  } catch {
+    return null;
+  }
 }
-function isVideoAllowed(userId) {
-  return (data.settings.videoAllowAdmins && isAdmin(userId)) || !!data.videoAllowedUsers[userId];
-}
-function htmlEscape(s='') { return String(s).replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c])); }
-function videoEmbedHtml(url) {
-  if (!url) return '';
+
+function toEmbedUrl(url) {
   try {
     const u = new URL(url);
-    if (u.hostname.includes('youtu.be')) {
-      const id = u.pathname.slice(1);
-      return `<iframe src="https://www.youtube.com/embed/${htmlEscape(id)}?autoplay=1" allow="autoplay; encrypted-media" allowfullscreen></iframe>`;
+    const host = u.hostname.replace(/^www\./, "").toLowerCase();
+
+    if (host === "youtube.com" && u.searchParams.get("v")) {
+      return `https://www.youtube.com/embed/${u.searchParams.get("v")}?autoplay=1`;
     }
-    if (u.hostname.includes('youtube.com')) {
-      const id = u.searchParams.get('v');
-      if (id) return `<iframe src="https://www.youtube.com/embed/${htmlEscape(id)}?autoplay=1" allow="autoplay; encrypted-media" allowfullscreen></iframe>`;
+
+    if (host === "youtu.be") {
+      const id = u.pathname.replace("/", "");
+      return `https://www.youtube.com/embed/${id}?autoplay=1`;
     }
-    return `<iframe src="${htmlEscape(url)}" allow="autoplay; encrypted-media" allowfullscreen></iframe>`;
-  } catch { return ''; }
+
+    if (host === "twitch.tv") {
+      const channel = u.pathname.split("/").filter(Boolean)[0];
+      return `https://player.twitch.tv/?channel=${channel}&parent=${process.env.RAILWAY_PUBLIC_DOMAIN || "localhost"}&autoplay=true`;
+    }
+
+    return url;
+  } catch {
+    return url;
+  }
 }
+
+function safeHtml(value) {
+  return String(value || "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+async function replySafe(interaction, payload) {
+  try {
+    if (interaction.deferred || interaction.replied) {
+      return await interaction.editReply(payload);
+    }
+
+    return await interaction.reply(payload);
+  } catch (error) {
+    console.error("Erreur reply interaction :", error);
+  }
+}
+
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMembers,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.GuildVoiceStates,
+    GatewayIntentBits.GuildInvites,
+    GatewayIntentBits.MessageContent
+  ],
+  partials: [Partials.Channel, Partials.Message, Partials.GuildMember]
+});
 
 const commands = [
-  new SlashCommandBuilder().setName('ntm').setDescription('Vérifie si le bot est fonctionnel.'),
-  new SlashCommandBuilder().setName('overlay_url').setDescription('Donne l’URL overlay vidéo OBS.'),
-  new SlashCommandBuilder().setName('video').setDescription('Envoie une vidéo vers l’overlay OBS.').addStringOption(o=>o.setName('lien').setDescription('Lien YouTube/Twitch').setRequired(true)),
-  new SlashCommandBuilder().setName('video_clear').setDescription('Efface la vidéo actuelle.'),
-  new SlashCommandBuilder().setName('video_allow').setDescription('Autorise une personne à utiliser /video.').addUserOption(o=>o.setName('membre').setDescription('Membre').setRequired(true)).setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
-  new SlashCommandBuilder().setName('video_deny').setDescription('Retire le droit /video.').addUserOption(o=>o.setName('membre').setDescription('Membre').setRequired(true)).setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
-  new SlashCommandBuilder().setName('video_permissions').setDescription('Liste les personnes autorisées pour /video.'),
-  new SlashCommandBuilder().setName('clear').setDescription('Supprime des messages dans le salon actuel.').addIntegerOption(o=>o.setName('nombre').setDescription('1 à 100').setMinValue(1).setMaxValue(100).setRequired(true)).setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
-  new SlashCommandBuilder().setName('clear_user').setDescription('Supprime les messages récents d’un membre.').addUserOption(o=>o.setName('membre').setDescription('Membre').setRequired(true)).addIntegerOption(o=>o.setName('nombre').setDescription('Messages à scanner').setMinValue(1).setMaxValue(500).setRequired(true)).setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
-  new SlashCommandBuilder().setName('trigger_add').setDescription('Ajoute un mot trigger.').addStringOption(o=>o.setName('mot').setDescription('Mot').setRequired(true)).addStringOption(o=>o.setName('action').setDescription('Action').setRequired(true).addChoices({name:'prévenir', value:'alert'}, {name:'supprimer', value:'delete'}, {name:'warn', value:'warn'}, {name:'timeout 5 min', value:'timeout_5m'}, {name:'timeout 1 h', value:'timeout_1h'})).addIntegerOption(o=>o.setName('limite').setDescription('Au bout de combien de triggers').setMinValue(1).setMaxValue(50).setRequired(true)).setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
-  new SlashCommandBuilder().setName('trigger_list').setDescription('Liste les triggers.'),
-  new SlashCommandBuilder().setName('trigger_remove').setDescription('Supprime un trigger.').addStringOption(o=>o.setName('id').setDescription('ID du trigger').setRequired(true)).setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
-  new SlashCommandBuilder().setName('trigger_toggle').setDescription('Active/désactive un trigger.').addStringOption(o=>o.setName('id').setDescription('ID du trigger').setRequired(true)).setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
-  new SlashCommandBuilder().setName('xp').setDescription('Affiche ton XP ou celui d’un membre.').addUserOption(o=>o.setName('membre').setDescription('Membre').setRequired(false)),
-  new SlashCommandBuilder().setName('leaderboard').setDescription('Affiche le leaderboard XP hebdo.'),
-  new SlashCommandBuilder().setName('xp_channel').setDescription('Choisit le salon des annonces XP.').addChannelOption(o=>o.setName('salon').setDescription('Salon').addChannelTypes(ChannelType.GuildText).setRequired(true)).setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
-  new SlashCommandBuilder().setName('weekly_reset').setDescription('Reset manuel du leaderboard hebdo.').setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
-  new SlashCommandBuilder().setName('monthly_announce').setDescription('Annonce manuelle du top mensuel.').setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
-  new SlashCommandBuilder().setName('valo_news').setDescription('Configure le salon des annonces VALORANT.').addChannelOption(o=>o.setName('salon').setDescription('Salon').addChannelTypes(ChannelType.GuildText).setRequired(true)).setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
-  new SlashCommandBuilder().setName('valo_test').setDescription('Teste l’annonce VALORANT.').setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
-].map(c=>c.toJSON());
+  new SlashCommandBuilder()
+    .setName("ntm")
+    .setDescription("Vérifie si le bot est fonctionnel."),
+
+  new SlashCommandBuilder()
+    .setName("clear")
+    .setDescription("Supprime les derniers messages du salon.")
+    .addIntegerOption(o =>
+      o.setName("nombre")
+        .setDescription("Nombre de messages à supprimer")
+        .setMinValue(1)
+        .setMaxValue(100)
+        .setRequired(true)
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
+
+  new SlashCommandBuilder()
+    .setName("clear_user")
+    .setDescription("Supprime les messages récents d’un membre.")
+    .addUserOption(o =>
+      o.setName("membre")
+        .setDescription("Membre ciblé")
+        .setRequired(true)
+    )
+    .addIntegerOption(o =>
+      o.setName("nombre")
+        .setDescription("Nombre de messages à scanner")
+        .setMinValue(1)
+        .setMaxValue(500)
+        .setRequired(true)
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
+
+  new SlashCommandBuilder()
+    .setName("clear_word")
+    .setDescription("Supprime les messages contenant un mot.")
+    .addStringOption(o =>
+      o.setName("mot")
+        .setDescription("Mot à chercher")
+        .setRequired(true)
+    )
+    .addIntegerOption(o =>
+      o.setName("nombre")
+        .setDescription("Nombre de messages à scanner")
+        .setMinValue(1)
+        .setMaxValue(500)
+        .setRequired(true)
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
+
+  new SlashCommandBuilder()
+    .setName("xp")
+    .setDescription("Affiche ton XP ou celui d’un membre.")
+    .addUserOption(o =>
+      o.setName("membre")
+        .setDescription("Membre")
+        .setRequired(false)
+    ),
+
+  new SlashCommandBuilder()
+    .setName("leaderboard")
+    .setDescription("Affiche le leaderboard.")
+    .addStringOption(o =>
+      o.setName("type")
+        .setDescription("Type de leaderboard")
+        .addChoices(
+          { name: "XP semaine", value: "weeklyXp" },
+          { name: "XP mois", value: "monthlyXp" },
+          { name: "XP total", value: "xp" },
+          { name: "Messages", value: "messages" },
+          { name: "Vocal", value: "voiceMs" }
+        )
+        .setRequired(false)
+    ),
+
+  new SlashCommandBuilder()
+    .setName("xp_channel")
+    .setDescription("Choisit le salon d’annonce XP.")
+    .addChannelOption(o =>
+      o.setName("salon")
+        .setDescription("Salon")
+        .addChannelTypes(ChannelType.GuildText)
+        .setRequired(true)
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+  new SlashCommandBuilder()
+    .setName("weekly_reset")
+    .setDescription("Reset manuel du leaderboard semaine.")
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+  new SlashCommandBuilder()
+    .setName("monthly_announce")
+    .setDescription("Annonce manuelle du top mensuel.")
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+  new SlashCommandBuilder()
+    .setName("trigger_add")
+    .setDescription("Ajoute un mot trigger.")
+    .addStringOption(o =>
+      o.setName("mot")
+        .setDescription("Mot")
+        .setRequired(true)
+    )
+    .addStringOption(o =>
+      o.setName("action")
+        .setDescription("Action")
+        .addChoices(
+          { name: "Prévenir seulement", value: "alert" },
+          { name: "Supprimer", value: "delete" },
+          { name: "Warn", value: "warn" },
+          { name: "Timeout 5 min", value: "timeout_5m" },
+          { name: "Timeout 1 h", value: "timeout_1h" }
+        )
+        .setRequired(true)
+    )
+    .addIntegerOption(o =>
+      o.setName("limite")
+        .setDescription("Nombre de fois avant action")
+        .setMinValue(1)
+        .setMaxValue(50)
+        .setRequired(false)
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
+
+  new SlashCommandBuilder()
+    .setName("trigger_list")
+    .setDescription("Liste les triggers."),
+
+  new SlashCommandBuilder()
+    .setName("trigger_remove")
+    .setDescription("Supprime un trigger.")
+    .addStringOption(o =>
+      o.setName("id")
+        .setDescription("ID du trigger")
+        .setRequired(true)
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
+
+  new SlashCommandBuilder()
+    .setName("trigger_toggle")
+    .setDescription("Active ou désactive un trigger.")
+    .addStringOption(o =>
+      o.setName("id")
+        .setDescription("ID du trigger")
+        .setRequired(true)
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
+
+  new SlashCommandBuilder()
+    .setName("video")
+    .setDescription("Envoie une vidéo dans l’overlay OBS.")
+    .addStringOption(o =>
+      o.setName("lien")
+        .setDescription("Lien vidéo")
+        .setRequired(true)
+    ),
+
+  new SlashCommandBuilder()
+    .setName("video_allow")
+    .setDescription("Autorise quelqu’un à utiliser /video.")
+    .addUserOption(o =>
+      o.setName("membre")
+        .setDescription("Membre")
+        .setRequired(true)
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+  new SlashCommandBuilder()
+    .setName("video_deny")
+    .setDescription("Retire l’autorisation /video.")
+    .addUserOption(o =>
+      o.setName("membre")
+        .setDescription("Membre")
+        .setRequired(true)
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+  new SlashCommandBuilder()
+    .setName("video_permissions")
+    .setDescription("Liste les gens autorisés à utiliser /video."),
+
+  new SlashCommandBuilder()
+    .setName("video_clear")
+    .setDescription("Efface la vidéo actuelle.")
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
+
+  new SlashCommandBuilder()
+    .setName("overlay_url")
+    .setDescription("Donne l’URL de l’overlay OBS."),
+
+  new SlashCommandBuilder()
+    .setName("valo_news")
+    .setDescription("Configure le salon des annonces VALORANT.")
+    .addChannelOption(o =>
+      o.setName("salon")
+        .setDescription("Salon")
+        .addChannelTypes(ChannelType.GuildText)
+        .setRequired(true)
+    )
+    .addBooleanOption(o =>
+      o.setName("actif")
+        .setDescription("Activer ou désactiver")
+        .setRequired(true)
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+  new SlashCommandBuilder()
+    .setName("valo_test")
+    .setDescription("Teste l’annonce VALORANT.")
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+  new SlashCommandBuilder()
+    .setName("bot_user_add")
+    .setDescription("Autorise un membre à utiliser les commandes du bot.")
+    .addUserOption(o =>
+      o.setName("membre")
+        .setDescription("Membre")
+        .setRequired(true)
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+  new SlashCommandBuilder()
+    .setName("bot_user_remove")
+    .setDescription("Retire un membre autorisé.")
+    .addUserOption(o =>
+      o.setName("membre")
+        .setDescription("Membre")
+        .setRequired(true)
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+  new SlashCommandBuilder()
+    .setName("bot_role_add")
+    .setDescription("Autorise un rôle à utiliser les commandes du bot.")
+    .addRoleOption(o =>
+      o.setName("role")
+        .setDescription("Rôle")
+        .setRequired(true)
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+  new SlashCommandBuilder()
+    .setName("bot_role_remove")
+    .setDescription("Retire un rôle autorisé.")
+    .addRoleOption(o =>
+      o.setName("role")
+        .setDescription("Rôle")
+        .setRequired(true)
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+  new SlashCommandBuilder()
+    .setName("bot_permissions")
+    .setDescription("Affiche les permissions du bot.")
+].map(c => c.toJSON());
 
 async function registerCommands() {
-  if (!process.env.DISCORD_TOKEN || !process.env.CLIENT_ID || !process.env.GUILD_ID) throw new Error('Variables DISCORD_TOKEN, CLIENT_ID ou GUILD_ID manquantes.');
-  const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN);
-  console.log('🚀 Enregistrement des commandes slash...');
-  await rest.put(Routes.applicationGuildCommands(process.env.CLIENT_ID, process.env.GUILD_ID), { body: commands });
-  console.log('✅ Commandes slash enregistrées.');
-}
-
-const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildVoiceStates, GatewayIntentBits.GuildMembers], partials: [Partials.Channel] });
-
-async function announceMonthly() {
-  const top = topMembers('xpMonth', 3);
-  if (!top.length) return;
-  const lines = ['🎉 **Classement mensuel terminé !**'];
-  ['🥇', '🥈', '🥉'].forEach((medal, i) => { if (top[i]) lines.push(`${medal} GG <@${top[i].id}> — **${top[i].xpMonth} XP**`); });
-  lines.push('\nGG au top 1, 2 et 3 !');
-  const channelId = data.settings.xpChannelId;
-  if (channelId) {
-    const ch = await client.channels.fetch(channelId).catch(()=>null);
-    if (ch) await ch.send(lines.join('\n')).catch(e=>setError(e,'monthly announce'));
+  if (!process.env.DISCORD_TOKEN || !process.env.CLIENT_ID || !process.env.GUILD_ID) {
+    throw new Error("Variables manquantes : DISCORD_TOKEN, CLIENT_ID ou GUILD_ID.");
   }
-  logEvent('MONTHLY_ANNOUNCE', { top });
-}
-function weeklyReset() {
-  for (const m of Object.values(data.members)) { m.messagesWeek = 0; m.voiceMsWeek = 0; m.xpWeek = 0; }
-  saveData();
-  logEvent('WEEKLY_RESET');
-}
-function monthlyReset() {
-  for (const m of Object.values(data.members)) { m.messagesMonth = 0; m.voiceMsMonth = 0; m.xpMonth = 0; }
-  saveData();
-  logEvent('MONTHLY_RESET');
+
+  const rest = new REST({ version: "10" }).setToken(process.env.DISCORD_TOKEN);
+
+  console.log("🚀 Enregistrement des commandes slash...");
+
+  await rest.put(
+    Routes.applicationGuildCommands(process.env.CLIENT_ID, process.env.GUILD_ID),
+    { body: commands }
+  );
+
+  console.log("✅ Commandes slash enregistrées.");
 }
 
-async function fetchLatestValoNews() {
-  const url = 'https://playvalorant.com/fr-fr/news/';
-  const res = await axios.get(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, timeout: 15000 });
-  const $ = cheerio.load(res.data);
-  const links = [];
-  $('a').each((_, el) => {
-    const href = $(el).attr('href');
-    const title = $(el).text().replace(/\s+/g,' ').trim();
-    if (!href || !title) return;
-    if (!href.includes('/fr-fr/news/')) return;
-    const full = href.startsWith('http') ? href : `https://playvalorant.com${href}`;
-    if (!links.find(x=>x.url===full)) links.push({ title, url: full });
+async function fetchLatestValorantNews() {
+  const db = loadDb();
+  const url = db.valorant.sourceUrl || "https://playvalorant.com/fr-fr/news/";
+
+  const response = await axios.get(url, {
+    headers: {
+      "User-Agent": "Mozilla/5.0 PoliceBot"
+    },
+    timeout: 15000
   });
-  return links[0] || { title: 'Actus VALORANT', url };
+
+  const $ = cheerio.load(response.data);
+  const links = [];
+
+  $("a").each((_, el) => {
+    const href = $(el).attr("href");
+    const text = $(el).text().replace(/\s+/g, " ").trim();
+
+    if (!href || !text) return;
+    if (!href.includes("/news/")) return;
+
+    const full = href.startsWith("http")
+      ? href
+      : `https://playvalorant.com${href}`;
+
+    links.push({
+      title: text.slice(0, 200),
+      url: full
+    });
+  });
+
+  const unique = links.filter((item, index, arr) => {
+    return arr.findIndex(x => x.url === item.url) === index;
+  });
+
+  return unique[0] || null;
 }
-async function postValoNews(force=false) {
-  const latest = await fetchLatestValoNews();
-  if (!force && data.settings.lastValoUrl === latest.url) return false;
-  const channelId = data.settings.valoNewsChannelId;
-  if (!channelId) return false;
-  const ch = await client.channels.fetch(channelId).catch(()=>null);
-  if (!ch) return false;
-  await ch.send({ embeds: [new EmbedBuilder().setTitle(`📰 ${latest.title}`).setURL(latest.url).setDescription('Nouvelle actu VALORANT.').addFields({ name: 'Source', value: `[Riot Games officiel](${latest.url})` }).setTimestamp()] });
-  data.settings.lastValoUrl = latest.url; saveData();
-  return true;
+
+async function postValorantNews(force = false) {
+  const db = loadDb();
+  if (!db.valorant.enabled && !force) return;
+  if (!db.valorant.channelId) return;
+
+  const latest = await fetchLatestValorantNews();
+  if (!latest) return;
+
+  if (!force && latest.url === db.valorant.lastPostedUrl) return;
+
+  const channel = await client.channels.fetch(db.valorant.channelId).catch(() => null);
+  if (!channel) return;
+
+  const embed = new EmbedBuilder()
+    .setTitle(`📰 ${latest.title}`)
+    .setDescription("Nouvelle actu VALORANT.")
+    .setURL(latest.url)
+    .addFields({ name: "Source", value: `[Riot Games officiel](${latest.url})` })
+    .setTimestamp();
+
+  await channel.send({ embeds: [embed] });
+
+  db.valorant.lastPostedUrl = latest.url;
+  saveDb(db);
+
+  logEvent("VALORANT_NEWS_POSTED", latest);
 }
 
-client.on('ready', () => {
-  clientReady = true;
-  console.log('=================================');
-  console.log('✅ BOT CONNECTÉ À DISCORD');
-  console.log(`🤖 ${client.user.tag}`);
-  console.log('=================================');
-  logEvent('BOT_CONNECTED', { bot: client.user.tag });
-  cron.schedule('0 0 * * 0', weeklyReset, { timezone: 'Europe/Paris' });
-  cron.schedule('59 23 28-31 * *', async () => {
-    const d = new Date();
-    const tomorrow = new Date(d); tomorrow.setDate(d.getDate()+1);
-    if (tomorrow.getDate() === 1) { await announceMonthly(); monthlyReset(); }
-  }, { timezone: 'Europe/Paris' });
-  cron.schedule('*/30 * * * *', async () => { if (data.settings.valoNewsEnabled) await postValoNews(false).catch(e=>setError(e,'valo cron')); }, { timezone: 'Europe/Paris' });
-});
-client.on('error', e=>setError(e,'discord client'));
-client.on('shardError', e=>setError(e,'discord shard'));
+async function announceMonthlyTop() {
+  const db = loadDb();
 
-client.on('messageCreate', async message => {
+  const top = Object.values(db.users)
+    .sort((a, b) => (b.monthlyXp || 0) - (a.monthlyXp || 0))
+    .slice(0, 3);
+
+  if (!top.length) return;
+
+  const channelId = db.settings.xpChannelId;
+  if (!channelId) return;
+
+  const channel = await client.channels.fetch(channelId).catch(() => null);
+  if (!channel) return;
+
+  const medals = ["🥇", "🥈", "🥉"];
+
+  const lines = top.map((u, i) => {
+    return `${medals[i]} GG <@${u.id}> — **${Math.floor(u.monthlyXp || 0)} XP**`;
+  });
+
+  await channel.send({
+    content: `🎉 **Classement mensuel terminé !**\n\n${lines.join("\n")}\n\nGG au top 1, 2 et 3 !`
+  });
+
+  logEvent("MONTHLY_TOP_ANNOUNCED", { top });
+}
+
+function resetWeeklyLeaderboard() {
+  const db = loadDb();
+
+  for (const user of Object.values(db.users)) {
+    user.weeklyXp = 0;
+    user.weeklyMessages = 0;
+    user.weeklyVoiceMs = 0;
+  }
+
+  saveDb(db);
+  logEvent("WEEKLY_RESET_DONE");
+}
+
+function resetMonthlyLeaderboard() {
+  const db = loadDb();
+
+  for (const user of Object.values(db.users)) {
+    user.monthlyXp = 0;
+    user.monthlyMessages = 0;
+    user.monthlyVoiceMs = 0;
+  }
+
+  saveDb(db);
+  logEvent("MONTHLY_RESET_DONE");
+}
+
+async function refreshInviteCache(guild) {
   try {
-    if (!message.guild || message.author.bot) return;
-    const m = ensureMember(message.author);
-    m.messagesWeek++; m.messagesMonth++; m.messagesTotal++; m.lastActive = nowIso();
-    addXp(message.author, 5, 'message');
-    const content = (message.content || '').toLowerCase();
-    for (const tr of data.triggers.filter(t=>t.enabled)) {
-      if (!content.includes(String(tr.word).toLowerCase())) continue;
-      const key = `${message.guild.id}:${message.author.id}:${tr.id}`;
-      data.triggerHits[key] = (data.triggerHits[key] || 0) + 1;
-      const count = data.triggerHits[key];
-      logEvent('TRIGGER_HIT', { user: message.author.tag, word: tr.word, count, action: tr.action });
-      if (count >= tr.limit) {
-        if (tr.action === 'delete' || tr.action === 'warn' || tr.action.startsWith('timeout')) await message.delete().catch(()=>{});
-        if (tr.action === 'alert') await message.channel.send(`⚠️ Trigger détecté chez ${message.author} : **${tr.word}**`).catch(()=>{});
-        if (tr.action === 'warn') { m.warns++; await message.channel.send(`${message.author}, avertissement pour mot interdit.`).catch(()=>{}); }
-        if (tr.action === 'timeout_5m') await message.member?.timeout(5*60*1000, `Trigger ${tr.word}`).catch(()=>{});
-        if (tr.action === 'timeout_1h') await message.member?.timeout(60*60*1000, `Trigger ${tr.word}`).catch(()=>{});
-        data.triggerHits[key] = 0;
-      }
-      break;
+    const invites = await guild.invites.fetch();
+    const db = loadDb();
+
+    db.invites.cache[guild.id] = {};
+
+    invites.forEach(inv => {
+      db.invites.cache[guild.id][inv.code] = {
+        code: inv.code,
+        uses: inv.uses || 0,
+        inviterId: inv.inviter?.id || null,
+        inviterTag: inv.inviter?.tag || null
+      };
+    });
+
+    saveDb(db);
+  } catch (error) {
+    logEvent("INVITE_CACHE_ERROR", { error: error.message });
+  }
+}
+
+client.once("ready", async () => {
+  console.log("=================================");
+  console.log("✅ BOT CONNECTÉ À DISCORD");
+  console.log(`🤖 Bot : ${client.user.tag}`);
+  console.log(`🆔 ID : ${client.user.id}`);
+  console.log("=================================");
+
+  logEvent("BOT_CONNECTED", {
+    bot: client.user.tag,
+    botId: client.user.id
+  });
+
+  const guild = await client.guilds.fetch(process.env.GUILD_ID).catch(() => null);
+  if (guild) await refreshInviteCache(guild);
+
+  cron.schedule("*/30 * * * *", async () => {
+    try {
+      await postValorantNews(false);
+    } catch (error) {
+      logEvent("VALORANT_CRON_ERROR", { error: error.message });
     }
-    saveData();
-  } catch (e) { setError(e, 'messageCreate'); }
-});
-client.on('voiceStateUpdate', (oldState, newState) => {
-  try {
-    const user = newState.member?.user || oldState.member?.user;
-    if (!user || user.bot) return;
-    const id = user.id;
-    if (!oldState.channelId && newState.channelId) data.activeVoice[id] = Date.now();
-    if (oldState.channelId && !newState.channelId) {
-      const start = data.activeVoice[id];
-      if (start) {
-        const ms = Date.now() - start;
-        const m = ensureMember(user); m.voiceMsWeek += ms; m.voiceMsMonth += ms; m.voiceMsTotal += ms;
-        const xp = Math.floor(ms / 60000) * 2;
-        addXp(user, xp, 'voice');
-        delete data.activeVoice[id]; saveData();
-      }
-    }
-    if (oldState.channelId && newState.channelId && oldState.channelId !== newState.channelId) data.activeVoice[id] = Date.now();
-  } catch (e) { setError(e, 'voiceStateUpdate'); }
+  }, {
+    timezone: process.env.TZ || "Europe/Paris"
+  });
+
+  cron.schedule("0 0 * * 0", () => {
+    resetWeeklyLeaderboard();
+  }, {
+    timezone: process.env.TZ || "Europe/Paris"
+  });
+
+  cron.schedule("0 0 1 * *", async () => {
+    await announceMonthlyTop();
+    resetMonthlyLeaderboard();
+  }, {
+    timezone: process.env.TZ || "Europe/Paris"
+  });
+
+  startWebServer();
 });
 
-client.on('interactionCreate', async interaction => {
+client.on("messageCreate", async message => {
+  if (!message.guild || message.author.bot) return;
+
+  const db = loadDb();
+  const user = ensureUser(db, message.author.id, message.author.tag);
+
+  user.messages += 1;
+  user.weeklyMessages += 1;
+  user.monthlyMessages += 1;
+
+  user.xp += 10;
+  user.weeklyXp += 10;
+  user.monthlyXp += 10;
+  user.lastActivity = new Date().toISOString();
+
+  const content = message.content.toLowerCase();
+
+  for (const trigger of db.triggers.filter(t => t.enabled !== false)) {
+    if (!content.includes(String(trigger.word).toLowerCase())) continue;
+
+    if (!user.triggerHits[trigger.id]) user.triggerHits[trigger.id] = 0;
+    user.triggerHits[trigger.id] += 1;
+
+    const hits = user.triggerHits[trigger.id];
+    const limit = trigger.limit || 1;
+
+    logEvent("TRIGGER_HIT", {
+      userId: message.author.id,
+      username: message.author.tag,
+      trigger: trigger.word,
+      hits
+    });
+
+    if (hits >= limit) {
+      if (trigger.action === "alert") {
+        await message.channel.send(`⚠️ Trigger détecté pour ${message.author}. Mot : **${trigger.word}**`);
+      }
+
+      if (trigger.action === "delete") {
+        await message.delete().catch(() => null);
+      }
+
+      if (trigger.action === "warn") {
+        await message.delete().catch(() => null);
+        user.warnings += 1;
+        await message.channel.send(`⚠️ ${message.author}, avertissement. Mot interdit détecté.`);
+      }
+
+      if (trigger.action === "timeout_5m") {
+        await message.delete().catch(() => null);
+        await message.member.timeout(5 * 60 * 1000, `Trigger : ${trigger.word}`).catch(() => null);
+      }
+
+      if (trigger.action === "timeout_1h") {
+        await message.delete().catch(() => null);
+        await message.member.timeout(60 * 60 * 1000, `Trigger : ${trigger.word}`).catch(() => null);
+      }
+    }
+
+    break;
+  }
+
+  saveDb(db);
+});
+
+client.on("voiceStateUpdate", (oldState, newState) => {
+  const db = loadDb();
+
+  const userId = newState.id || oldState.id;
+  const member = newState.member || oldState.member;
+  if (!member || member.user.bot) return;
+
+  const user = ensureUser(db, userId, member.user.tag);
+
+  const oldChannel = oldState.channelId;
+  const newChannel = newState.channelId;
+  const now = Date.now();
+
+  if (!oldChannel && newChannel) {
+    user.voiceJoinAt = now;
+  }
+
+  if (oldChannel && !newChannel) {
+    if (user.voiceJoinAt) {
+      const diff = now - user.voiceJoinAt;
+      user.voiceMs += diff;
+      user.weeklyVoiceMs += diff;
+      user.monthlyVoiceMs += diff;
+
+      const minutes = Math.floor(diff / 60000);
+      const xpGain = minutes * 5;
+
+      user.xp += xpGain;
+      user.weeklyXp += xpGain;
+      user.monthlyXp += xpGain;
+      user.voiceJoinAt = null;
+    }
+  }
+
+  if (oldChannel && newChannel && oldChannel !== newChannel) {
+    user.voiceJoinAt = now;
+  }
+
+  saveDb(db);
+});
+
+client.on("guildMemberAdd", async member => {
+  try {
+    const guild = member.guild;
+    const oldDb = loadDb();
+    const oldCache = oldDb.invites.cache[guild.id] || {};
+
+    const invites = await guild.invites.fetch();
+    let usedInvite = null;
+
+    invites.forEach(inv => {
+      const old = oldCache[inv.code];
+      if (old && (inv.uses || 0) > old.uses) {
+        usedInvite = {
+          code: inv.code,
+          inviterId: inv.inviter?.id || null,
+          inviterTag: inv.inviter?.tag || null
+        };
+      }
+    });
+
+    const db = loadDb();
+    const joinedUser = ensureUser(db, member.id, member.user.tag);
+
+    if (usedInvite && usedInvite.inviterId) {
+      joinedUser.invitedBy = usedInvite.inviterId;
+
+      const inviter = ensureUser(db, usedInvite.inviterId, usedInvite.inviterTag || "unknown");
+      inviter.invites += 1;
+
+      db.invites.joins[member.id] = usedInvite;
+    }
+
+    saveDb(db);
+    await refreshInviteCache(guild);
+  } catch (error) {
+    logEvent("INVITE_TRACK_ERROR", { error: error.message });
+  }
+});
+
+client.on("inviteCreate", invite => {
+  refreshInviteCache(invite.guild).catch(() => null);
+});
+
+client.on("inviteDelete", invite => {
+  refreshInviteCache(invite.guild).catch(() => null);
+});
+
+client.on("interactionCreate", async interaction => {
   if (!interaction.isChatInputCommand()) return;
+
   try {
-    const cmd = interaction.commandName;
-    if (cmd === 'ntm') {
-      const uptime = Math.floor((Date.now()-START_TIME)/1000);
-      return interaction.reply({ ephemeral: true, content: `✅ **Bot fonctionnel**\nPing: ${client.ws.ping}ms\nUptime: ${Math.floor(uptime/60)} min\nMembres suivis: ${Object.keys(data.members).length}\nTriggers actifs: ${data.triggers.filter(t=>t.enabled).length}\nDernière erreur: ${lastError ? `${lastError.context} - ${lastError.message}` : 'aucune'}` });
+    const member = interaction.member;
+    const command = interaction.commandName;
+
+    const publicCommands = ["ntm", "xp", "leaderboard", "overlay_url"];
+
+    if (!publicCommands.includes(command) && !memberCanUse(member)) {
+      return replySafe(interaction, {
+        content: "❌ Tu n’as pas la permission d’utiliser cette commande.",
+        ephemeral: true
+      });
     }
-    if (cmd === 'overlay_url') {
-      const url = `${data.settings.publicUrl || process.env.PUBLIC_URL || 'https://TON-DOMAINE-RAILWAY'}/overlay/video?key=${data.settings.overlayKey}`;
-      return interaction.reply({ ephemeral: true, content: `🎥 URL overlay OBS :\n${url}` });
+
+    if (command === "ntm") {
+      const db = loadDb();
+      const uptime = Math.floor(process.uptime());
+
+      return replySafe(interaction, {
+        embeds: [
+          new EmbedBuilder()
+            .setTitle("✅ Bot fonctionnel")
+            .addFields(
+              { name: "Ping", value: `${client.ws.ping} ms`, inline: true },
+              { name: "Uptime", value: `${Math.floor(uptime / 60)} min`, inline: true },
+              { name: "Utilisateurs suivis", value: `${Object.keys(db.users).length}`, inline: true },
+              { name: "Triggers actifs", value: `${db.triggers.filter(t => t.enabled !== false).length}`, inline: true },
+              { name: "Dernière erreur", value: db.logs.lastError ? `\`${db.logs.lastError.type}\`` : "Aucune", inline: false }
+            )
+            .setTimestamp()
+        ],
+        ephemeral: true
+      });
     }
-    if (cmd === 'video') {
-      if (!isVideoAllowed(interaction.user.id)) return interaction.reply({ ephemeral:true, content:'❌ Tu n’as pas le droit d’utiliser /video.' });
-      const link = interaction.options.getString('lien');
-      if (!data.settings.videoEnabled) return interaction.reply({ ephemeral:true, content:'❌ La vidéo est désactivée.' });
-      if (!isAllowedDomain(link)) return interaction.reply({ ephemeral:true, content:`❌ Domaine non autorisé. Domaines: ${data.settings.videoAllowedDomains.join(', ')}` });
-      data.currentVideo = { url: link, byId: interaction.user.id, byName: interaction.user.tag, date: nowIso(), until: Date.now() + (data.settings.videoDurationSeconds * 1000) };
-      saveData(); logEvent('VIDEO_SET', data.currentVideo);
-      return interaction.reply({ content:`🎥 Vidéo envoyée sur l’overlay par **${interaction.user.username}**.` });
+
+    if (command === "clear") {
+      const nombre = interaction.options.getInteger("nombre");
+      await interaction.deferReply({ ephemeral: true });
+
+      const messages = await interaction.channel.messages.fetch({ limit: nombre });
+      const deleted = await interaction.channel.bulkDelete(messages, true);
+
+      logEvent("CLEAR", {
+        moderator: interaction.user.tag,
+        channelId: interaction.channel.id,
+        count: deleted.size
+      });
+
+      return interaction.editReply(`✅ ${deleted.size} messages supprimés.`);
     }
-    if (cmd === 'video_clear') { data.currentVideo = null; saveData(); return interaction.reply({ ephemeral:true, content:'✅ Vidéo effacée.' }); }
-    if (cmd === 'video_allow') { const u = interaction.options.getUser('membre'); data.videoAllowedUsers[u.id] = u.tag; saveData(); return interaction.reply({ ephemeral:true, content:`✅ ${u.tag} peut utiliser /video.` }); }
-    if (cmd === 'video_deny') { const u = interaction.options.getUser('membre'); delete data.videoAllowedUsers[u.id]; saveData(); return interaction.reply({ ephemeral:true, content:`✅ ${u.tag} retiré.` }); }
-    if (cmd === 'video_permissions') { return interaction.reply({ ephemeral:true, content: Object.values(data.videoAllowedUsers).join('\n') || 'Personne autorisé.' }); }
-    if (cmd === 'clear') { const n = interaction.options.getInteger('nombre'); await interaction.deferReply({ ephemeral:true }); const msgs = await interaction.channel.messages.fetch({ limit: n }); await interaction.channel.bulkDelete(msgs, true); return interaction.editReply(`✅ ${msgs.size} messages supprimés.`); }
-    if (cmd === 'clear_user') { await interaction.deferReply({ ephemeral:true }); const u = interaction.options.getUser('membre'); const n = interaction.options.getInteger('nombre'); const msgs = await interaction.channel.messages.fetch({ limit: Math.min(n, 100) }); const targets = msgs.filter(m=>m.author.id===u.id); await interaction.channel.bulkDelete(targets, true); return interaction.editReply(`✅ ${targets.size} messages de ${u.tag} supprimés.`); }
-    if (cmd === 'trigger_add') { const tr = { id: `trg_${Date.now()}`, word: interaction.options.getString('mot'), action: interaction.options.getString('action'), limit: interaction.options.getInteger('limite'), enabled: true }; data.triggers.push(tr); saveData(); return interaction.reply({ ephemeral:true, content:`✅ Trigger ajouté: ${tr.id}` }); }
-    if (cmd === 'trigger_list') { return interaction.reply({ ephemeral:true, content: data.triggers.map(t=>`${t.id} | ${t.enabled?'ON':'OFF'} | ${t.word} | ${t.action} | limite ${t.limit}`).join('\n') || 'Aucun trigger.' }); }
-    if (cmd === 'trigger_remove') { const id = interaction.options.getString('id'); data.triggers = data.triggers.filter(t=>t.id!==id); saveData(); return interaction.reply({ ephemeral:true, content:`✅ Trigger supprimé: ${id}` }); }
-    if (cmd === 'trigger_toggle') { const t = data.triggers.find(x=>x.id===interaction.options.getString('id')); if (!t) return interaction.reply({ ephemeral:true, content:'Introuvable.' }); t.enabled = !t.enabled; saveData(); return interaction.reply({ ephemeral:true, content:`✅ ${t.id} = ${t.enabled?'ON':'OFF'}` }); }
-    if (cmd === 'xp') { const u = interaction.options.getUser('membre') || interaction.user; const m = ensureMember(u); return interaction.reply({ content:`🏆 **${m.username}**\nXP semaine: ${m.xpWeek}\nXP mois: ${m.xpMonth}\nMessages semaine: ${m.messagesWeek}\nVocal semaine: ${fmtMs(m.voiceMsWeek)}` }); }
-    if (cmd === 'leaderboard') { const lines = topMembers('xpWeek', 10).map((m,i)=>`${i+1}. ${m.username} — ${m.xpWeek} XP`); return interaction.reply(lines.join('\n') || 'Aucun XP.'); }
-    if (cmd === 'xp_channel') { const ch = interaction.options.getChannel('salon'); data.settings.xpChannelId = ch.id; saveData(); return interaction.reply({ ephemeral:true, content:`✅ Salon XP: #${ch.name}` }); }
-    if (cmd === 'weekly_reset') { weeklyReset(); return interaction.reply({ ephemeral:true, content:'✅ Leaderboard semaine reset.' }); }
-    if (cmd === 'monthly_announce') { await announceMonthly(); return interaction.reply({ ephemeral:true, content:'✅ Top mensuel annoncé.' }); }
-    if (cmd === 'valo_news') { const ch = interaction.options.getChannel('salon'); data.settings.valoNewsChannelId = ch.id; data.settings.valoNewsEnabled = true; saveData(); return interaction.reply({ ephemeral:true, content:`✅ Actus VALORANT dans #${ch.name}` }); }
-    if (cmd === 'valo_test') { await interaction.deferReply({ephemeral:true}); const ok = await postValoNews(true); return interaction.editReply(ok ? '✅ Test envoyé.' : '❌ Salon VALORANT non configuré.'); }
-  } catch (e) { setError(e, `interaction ${interaction.commandName}`); if (interaction.deferred || interaction.replied) return interaction.editReply('❌ Erreur. Regarde Railway logs.').catch(()=>{}); return interaction.reply({ ephemeral:true, content:'❌ Erreur. Regarde Railway logs.' }).catch(()=>{}); }
+
+    if (command === "clear_user") {
+      const target = interaction.options.getUser("membre");
+      const nombre = interaction.options.getInteger("nombre");
+      await interaction.deferReply({ ephemeral: true });
+
+      const messages = await interaction.channel.messages.fetch({ limit: nombre });
+      const filtered = messages.filter(m => m.author.id === target.id);
+      const deleted = await interaction.channel.bulkDelete(filtered, true);
+
+      return interaction.editReply(`✅ ${deleted.size} messages de ${target.tag} supprimés.`);
+    }
+
+    if (command === "clear_word") {
+      const mot = interaction.options.getString("mot").toLowerCase();
+      const nombre = interaction.options.getInteger("nombre");
+      await interaction.deferReply({ ephemeral: true });
+
+      const messages = await interaction.channel.messages.fetch({ limit: nombre });
+      const filtered = messages.filter(m => m.content.toLowerCase().includes(mot));
+      const deleted = await interaction.channel.bulkDelete(filtered, true);
+
+      return interaction.editReply(`✅ ${deleted.size} messages contenant **${mot}** supprimés.`);
+    }
+
+    if (command === "xp") {
+      const target = interaction.options.getUser("membre") || interaction.user;
+      const db = loadDb();
+      const user = ensureUser(db, target.id, target.tag);
+      saveDb(db);
+
+      return replySafe(interaction, {
+        embeds: [
+          new EmbedBuilder()
+            .setTitle(`XP de ${target.username}`)
+            .addFields(
+              { name: "XP total", value: `${Math.floor(user.xp)}`, inline: true },
+              { name: "XP semaine", value: `${Math.floor(user.weeklyXp)}`, inline: true },
+              { name: "XP mois", value: `${Math.floor(user.monthlyXp)}`, inline: true },
+              { name: "Messages", value: `${user.messages}`, inline: true },
+              { name: "Temps vocal", value: formatMs(user.voiceMs), inline: true },
+              { name: "Invites", value: `${user.invites}`, inline: true }
+            )
+        ]
+      });
+    }
+
+    if (command === "leaderboard") {
+      const type = interaction.options.getString("type") || "weeklyXp";
+      const db = loadDb();
+
+      const top = Object.values(db.users)
+        .sort((a, b) => (b[type] || 0) - (a[type] || 0))
+        .slice(0, 10);
+
+      const lines = top.map((u, i) => {
+        let value = u[type] || 0;
+        if (type.includes("voice")) value = formatMs(value);
+        else value = Math.floor(value);
+
+        return `**${i + 1}.** <@${u.id}> — ${value}`;
+      });
+
+      return replySafe(interaction, {
+        embeds: [
+          new EmbedBuilder()
+            .setTitle(`🏆 Leaderboard ${type}`)
+            .setDescription(lines.join("\n") || "Aucune donnée.")
+        ]
+      });
+    }
+
+    if (command === "xp_channel") {
+      const salon = interaction.options.getChannel("salon");
+      const db = loadDb();
+      db.settings.xpChannelId = salon.id;
+      saveDb(db);
+
+      return replySafe(interaction, {
+        content: `✅ Salon XP configuré : ${salon}`,
+        ephemeral: true
+      });
+    }
+
+    if (command === "weekly_reset") {
+      resetWeeklyLeaderboard();
+      return replySafe(interaction, {
+        content: "✅ Leaderboard semaine reset.",
+        ephemeral: true
+      });
+    }
+
+    if (command === "monthly_announce") {
+      await announceMonthlyTop();
+      return replySafe(interaction, {
+        content: "✅ Top mensuel annoncé.",
+        ephemeral: true
+      });
+    }
+
+    if (command === "trigger_add") {
+      const mot = interaction.options.getString("mot");
+      const action = interaction.options.getString("action");
+      const limite = interaction.options.getInteger("limite") || 1;
+
+      const db = loadDb();
+      const trigger = {
+        id: `trg_${Date.now()}`,
+        word: mot,
+        action,
+        limit: limite,
+        enabled: true
+      };
+
+      db.triggers.push(trigger);
+      saveDb(db);
+
+      return replySafe(interaction, {
+        content: `✅ Trigger ajouté : \`${trigger.id}\` mot **${mot}**, action **${action}**, limite **${limite}**.`,
+        ephemeral: true
+      });
+    }
+
+    if (command === "trigger_list") {
+      const db = loadDb();
+
+      const list = db.triggers.map(t => {
+        return `\`${t.id}\` — **${t.word}** → ${t.action}, limite ${t.limit}, ${t.enabled === false ? "désactivé" : "actif"}`;
+      });
+
+      return replySafe(interaction, {
+        content: list.join("\n") || "Aucun trigger.",
+        ephemeral: true
+      });
+    }
+
+    if (command === "trigger_remove") {
+      const id = interaction.options.getString("id");
+      const db = loadDb();
+      db.triggers = db.triggers.filter(t => t.id !== id);
+      saveDb(db);
+
+      return replySafe(interaction, {
+        content: `✅ Trigger supprimé : ${id}`,
+        ephemeral: true
+      });
+    }
+
+    if (command === "trigger_toggle") {
+      const id = interaction.options.getString("id");
+      const db = loadDb();
+      const trigger = db.triggers.find(t => t.id === id);
+
+      if (!trigger) {
+        return replySafe(interaction, {
+          content: "❌ Trigger introuvable.",
+          ephemeral: true
+        });
+      }
+
+      trigger.enabled = trigger.enabled === false;
+      saveDb(db);
+
+      return replySafe(interaction, {
+        content: `✅ Trigger ${trigger.enabled ? "activé" : "désactivé"} : ${id}`,
+        ephemeral: true
+      });
+    }
+
+    if (command === "video") {
+      const url = interaction.options.getString("lien");
+      const db = loadDb();
+
+      if (!db.video.enabled) {
+        return replySafe(interaction, {
+          content: "❌ La commande vidéo est désactivée.",
+          ephemeral: true
+        });
+      }
+
+      const allowed =
+        db.video.allowedUsers.includes(interaction.user.id) ||
+        isAdmin(interaction.user.id) && db.video.adminsCanUse;
+
+      if (!allowed) {
+        return replySafe(interaction, {
+          content: "❌ Tu n’es pas autorisé à utiliser /video.",
+          ephemeral: true
+        });
+      }
+
+      const domain = normalizeUrlDomain(url);
+      const allowedDomain = db.video.allowedDomains.some(d => domain === d || domain?.endsWith(`.${d}`));
+
+      if (!allowedDomain) {
+        return replySafe(interaction, {
+          content: `❌ Domaine non autorisé. Domaines : ${db.video.allowedDomains.join(", ")}`,
+          ephemeral: true
+        });
+      }
+
+      const id = crypto.randomBytes(8).toString("hex");
+
+      db.video.current = {
+        id,
+        url,
+        embedUrl: toEmbedUrl(url),
+        author: interaction.user.tag,
+        authorId: interaction.user.id,
+        createdAt: Date.now(),
+        expiresAt: Date.now() + (db.video.durationSeconds || 120) * 1000
+      };
+
+      saveDb(db);
+
+      return replySafe(interaction, {
+        content: "✅ Vidéo envoyée sur l’overlay.",
+        ephemeral: true
+      });
+    }
+
+    if (command === "video_allow") {
+      const target = interaction.options.getUser("membre");
+      const db = loadDb();
+
+      if (!db.video.allowedUsers.includes(target.id)) {
+        db.video.allowedUsers.push(target.id);
+      }
+
+      saveDb(db);
+
+      return replySafe(interaction, {
+        content: `✅ ${target.tag} peut utiliser /video.`,
+        ephemeral: true
+      });
+    }
+
+    if (command === "video_deny") {
+      const target = interaction.options.getUser("membre");
+      const db = loadDb();
+
+      db.video.allowedUsers = db.video.allowedUsers.filter(id => id !== target.id);
+      saveDb(db);
+
+      return replySafe(interaction, {
+        content: `✅ ${target.tag} ne peut plus utiliser /video.`,
+        ephemeral: true
+      });
+    }
+
+    if (command === "video_permissions") {
+      const db = loadDb();
+
+      const list = db.video.allowedUsers.map(id => `<@${id}>`);
+
+      return replySafe(interaction, {
+        content: list.length ? list.join("\n") : "Aucune personne autorisée.",
+        ephemeral: true
+      });
+    }
+
+    if (command === "video_clear") {
+      const db = loadDb();
+      db.video.current = null;
+      saveDb(db);
+
+      return replySafe(interaction, {
+        content: "✅ Vidéo effacée.",
+        ephemeral: true
+      });
+    }
+
+    if (command === "overlay_url") {
+      const db = loadDb();
+      const url = `${getPublicUrl()}/overlay/video?key=${db.video.overlayKey}`;
+
+      return replySafe(interaction, {
+        content: `🎥 URL overlay OBS :\n${url}`,
+        ephemeral: true
+      });
+    }
+
+    if (command === "valo_news") {
+      const salon = interaction.options.getChannel("salon");
+      const actif = interaction.options.getBoolean("actif");
+
+      const db = loadDb();
+      db.valorant.channelId = salon.id;
+      db.valorant.enabled = actif;
+      saveDb(db);
+
+      return replySafe(interaction, {
+        content: `✅ Actus VALORANT ${actif ? "activées" : "désactivées"} dans ${salon}.`,
+        ephemeral: true
+      });
+    }
+
+    if (command === "valo_test") {
+      await postValorantNews(true);
+
+      return replySafe(interaction, {
+        content: "✅ Test actu VALORANT envoyé.",
+        ephemeral: true
+      });
+    }
+
+    if (command === "bot_user_add") {
+      const target = interaction.options.getUser("membre");
+      const db = loadDb();
+
+      if (!db.permissions.users.includes(target.id)) {
+        db.permissions.users.push(target.id);
+      }
+
+      saveDb(db);
+
+      return replySafe(interaction, {
+        content: `✅ ${target.tag} autorisé.`,
+        ephemeral: true
+      });
+    }
+
+    if (command === "bot_user_remove") {
+      const target = interaction.options.getUser("membre");
+      const db = loadDb();
+
+      db.permissions.users = db.permissions.users.filter(id => id !== target.id);
+      saveDb(db);
+
+      return replySafe(interaction, {
+        content: `✅ ${target.tag} retiré.`,
+        ephemeral: true
+      });
+    }
+
+    if (command === "bot_role_add") {
+      const role = interaction.options.getRole("role");
+      const db = loadDb();
+
+      if (!db.permissions.roles.includes(role.id)) {
+        db.permissions.roles.push(role.id);
+      }
+
+      saveDb(db);
+
+      return replySafe(interaction, {
+        content: `✅ Rôle ${role} autorisé.`,
+        ephemeral: true
+      });
+    }
+
+    if (command === "bot_role_remove") {
+      const role = interaction.options.getRole("role");
+      const db = loadDb();
+
+      db.permissions.roles = db.permissions.roles.filter(id => id !== role.id);
+      saveDb(db);
+
+      return replySafe(interaction, {
+        content: `✅ Rôle ${role} retiré.`,
+        ephemeral: true
+      });
+    }
+
+    if (command === "bot_permissions") {
+      const db = loadDb();
+
+      return replySafe(interaction, {
+        content:
+          `👤 Utilisateurs autorisés :\n${db.permissions.users.map(id => `<@${id}>`).join("\n") || "Aucun"}\n\n` +
+          `🎭 Rôles autorisés :\n${db.permissions.roles.map(id => `<@&${id}>`).join("\n") || "Aucun"}`,
+        ephemeral: true
+      });
+    }
+  } catch (error) {
+    console.error(error);
+    logEvent("COMMAND_ERROR", {
+      command: interaction.commandName,
+      error: error.message,
+      stack: error.stack
+    });
+
+    return replySafe(interaction, {
+      content: "❌ Une erreur est survenue. Regarde les logs Railway.",
+      ephemeral: true
+    });
+  }
 });
 
-const app = express();
-app.use(express.urlencoded({ extended: true }));
-app.use(express.json());
-app.use(session({ secret: process.env.SESSION_SECRET || 'change-me', resave: false, saveUninitialized: false }));
-function requirePanel(req,res,next){ if(req.session.ok) return next(); res.redirect('/login'); }
-app.get('/login',(req,res)=>res.send(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font-family:Arial;background:#111827;color:white;display:grid;place-items:center;height:100vh}form{background:#1f2937;padding:24px;border-radius:16px}input,button{padding:12px;border-radius:8px;border:0;margin:6px;width:260px}button{background:#5865f2;color:white}</style><form method="post"><h1>Panel Police Bot</h1><input name="code" type="password" placeholder="Code admin"><button>Entrer</button></form>`));
-app.post('/login',(req,res)=>{ if(req.body.code && req.body.code===process.env.ADMIN_CODE){ req.session.ok=true; return res.redirect('/'); } res.status(403).send('Code faux'); });
-app.get('/logout',(req,res)=>{ req.session.destroy(()=>res.redirect('/login')); });
-app.get('/', requirePanel, async (req,res)=>{
-  const ov = overlayUrl(req);
-  const lb = topMembers('xpWeek',10).map((m,i)=>`<tr><td>${i+1}</td><td>${htmlEscape(m.username)}</td><td>${m.xpWeek}</td><td>${m.messagesWeek}</td><td>${fmtMs(m.voiceMsWeek)}</td></tr>`).join('');
-  const triggers = data.triggers.map(t=>`<tr><td>${t.id}</td><td>${htmlEscape(t.word)}</td><td>${t.action}</td><td>${t.limit}</td><td>${t.enabled?'ON':'OFF'}</td><td><form method="post" action="/trigger/remove"><input type="hidden" name="id" value="${t.id}"><button>Supprimer</button></form><form method="post" action="/trigger/toggle"><input type="hidden" name="id" value="${t.id}"><button>ON/OFF</button></form></td></tr>`).join('');
-  const allowed = Object.entries(data.videoAllowedUsers).map(([id,name])=>`<tr><td>${htmlEscape(name)}</td><td><form method="post" action="/video/deny"><input type="hidden" name="id" value="${id}"><button>Retirer</button></form></td></tr>`).join('');
-  const logs = data.logs.slice(-50).reverse().map(l=>`<pre>${htmlEscape(JSON.stringify(l,null,2))}</pre>`).join('');
-  res.send(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font-family:Arial;background:#111827;color:#f9fafb;margin:0}.wrap{max-width:1200px;margin:auto;padding:24px}.card{background:#1f2937;padding:18px;border-radius:16px;margin:16px 0}input,select,button{padding:10px;border-radius:8px;border:0;margin:4px}button{background:#5865f2;color:white;cursor:pointer}table{width:100%;border-collapse:collapse}td,th{border-bottom:1px solid #374151;padding:8px}pre{background:#030712;padding:10px;border-radius:8px;overflow:auto}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}</style><div class="wrap"><h1>Panel Police Bot</h1><p><a href="/logout" style="color:white">Déconnexion</a></p><div class="card"><h2>État</h2><p>Discord: ${clientReady?'✅ connecté':'❌ pas connecté'} | Ping: ${client.ws.ping}ms | Dernière erreur: ${lastError?htmlEscape(lastError.message):'aucune'}</p><p><b>URL overlay OBS:</b></p><input style="width:90%" readonly value="${htmlEscape(ov)}"><p>OBS → Source navigateur → colle cette URL.</p></div><div class="grid"><div class="card"><h2>Vidéos OBS/Twitch</h2><form method="post" action="/video/settings"><label><input type="checkbox" name="enabled" ${data.settings.videoEnabled?'checked':''}> Activer /video</label><br><label><input type="checkbox" name="allowAdmins" ${data.settings.videoAllowAdmins?'checked':''}> Admins autorisés</label><br><input name="duration" type="number" value="${data.settings.videoDurationSeconds}" min="5"> durée secondes<br><input name="domains" style="width:90%" value="${htmlEscape(data.settings.videoAllowedDomains.join(','))}"><br><button>Enregistrer</button></form><form method="post" action="/video/key"><button>Générer nouvelle clé overlay</button></form><form method="post" action="/video/send"><input name="url" style="width:80%" placeholder="Lien vidéo"><button>Envoyer</button></form><form method="post" action="/video/clear"><button>Effacer vidéo</button></form><h3>Autoriser pseudo Discord</h3><form method="post" action="/video/allow"><input name="username" placeholder="Pseudo affiché"><input name="id" placeholder="ID Discord si tu l’as"><button>Ajouter</button></form><table>${allowed}</table></div><div class="card"><h2>Triggers</h2><form method="post" action="/trigger/add"><input name="word" placeholder="mot"><select name="action"><option value="alert">prévenir</option><option value="delete">supprimer</option><option value="warn">warn</option><option value="timeout_5m">timeout 5 min</option><option value="timeout_1h">timeout 1 h</option></select><input name="limit" type="number" value="1" min="1"><button>Ajouter</button></form><table><tr><th>ID</th><th>Mot</th><th>Action</th><th>Limite</th><th>État</th><th></th></tr>${triggers}</table></div></div><div class="card"><h2>Leaderboard semaine</h2><table><tr><th>#</th><th>Pseudo</th><th>XP</th><th>Messages</th><th>Vocal</th></tr>${lb}</table><form method="post" action="/weekly_reset"><button>Reset semaine maintenant</button></form><form method="post" action="/monthly_announce"><button>Annoncer top mensuel maintenant</button></form></div><div class="card"><h2>VALORANT</h2><form method="post" action="/valo/settings"><label><input type="checkbox" name="enabled" ${data.settings.valoNewsEnabled?'checked':''}> Activer actus auto</label><input name="channelId" value="${data.settings.valoNewsChannelId||''}" placeholder="ID salon annonces"><button>Enregistrer</button></form><form method="post" action="/valo/test"><button>Tester annonce VALORANT</button></form></div><div class="card"><h2>Logs</h2>${logs}</div></div>`);
-});
-app.post('/video/settings', requirePanel, (req,res)=>{ data.settings.videoEnabled=!!req.body.enabled; data.settings.videoAllowAdmins=!!req.body.allowAdmins; data.settings.videoDurationSeconds=Math.max(5, Number(req.body.duration)||60); data.settings.videoAllowedDomains=String(req.body.domains||'youtube.com,youtu.be,twitch.tv').split(',').map(s=>s.trim()).filter(Boolean); saveData(); res.redirect('/'); });
-app.post('/video/key', requirePanel, (req,res)=>{ data.settings.overlayKey=crypto.randomBytes(16).toString('hex'); saveData(); res.redirect('/'); });
-app.post('/video/send', requirePanel, (req,res)=>{ if(isAllowedDomain(req.body.url)){ data.currentVideo={url:req.body.url,byName:'Panel',date:nowIso(),until:Date.now()+data.settings.videoDurationSeconds*1000}; saveData(); } res.redirect('/'); });
-app.post('/video/clear', requirePanel, (req,res)=>{ data.currentVideo=null; saveData(); res.redirect('/'); });
-app.post('/video/allow', requirePanel, (req,res)=>{ const id=req.body.id||`manual_${Date.now()}`; data.videoAllowedUsers[id]=req.body.username||id; saveData(); res.redirect('/'); });
-app.post('/video/deny', requirePanel, (req,res)=>{ delete data.videoAllowedUsers[req.body.id]; saveData(); res.redirect('/'); });
-app.post('/trigger/add', requirePanel, (req,res)=>{ data.triggers.push({id:`trg_${Date.now()}`,word:req.body.word,action:req.body.action,limit:Number(req.body.limit)||1,enabled:true}); saveData(); res.redirect('/'); });
-app.post('/trigger/remove', requirePanel, (req,res)=>{ data.triggers=data.triggers.filter(t=>t.id!==req.body.id); saveData(); res.redirect('/'); });
-app.post('/trigger/toggle', requirePanel, (req,res)=>{ const t=data.triggers.find(x=>x.id===req.body.id); if(t)t.enabled=!t.enabled; saveData(); res.redirect('/'); });
-app.post('/weekly_reset', requirePanel, (req,res)=>{ weeklyReset(); res.redirect('/'); });
-app.post('/monthly_announce', requirePanel, async (req,res)=>{ await announceMonthly(); res.redirect('/'); });
-app.post('/valo/settings', requirePanel, (req,res)=>{ data.settings.valoNewsEnabled=!!req.body.enabled; data.settings.valoNewsChannelId=req.body.channelId||null; saveData(); res.redirect('/'); });
-app.post('/valo/test', requirePanel, async (req,res)=>{ await postValoNews(true).catch(e=>setError(e,'valo test panel')); res.redirect('/'); });
-app.get('/overlay/video', (req,res)=>{
-  if (req.query.key !== data.settings.overlayKey) return res.status(403).send('Forbidden');
-  const v = data.currentVideo;
-  const expired = v && v.until && Date.now() > v.until;
-  if (expired) { data.currentVideo=null; saveData(); }
-  const html = data.currentVideo ? videoEmbedHtml(data.currentVideo.url) : '';
-  res.send(`<!doctype html><html><head><meta http-equiv="refresh" content="3"><style>html,body{margin:0;background:transparent;width:100%;height:100%;overflow:hidden}iframe{width:100vw;height:100vh;border:0}</style></head><body>${html}</body></html>`);
-});
-
-async function main() {
-  try { await registerCommands(); } catch(e) { setError(e,'register commands'); process.exit(1); }
-  if (process.argv.includes('--register-only')) process.exit(0);
-  const PORT = process.env.PORT || 3000;
-  app.listen(PORT, () => console.log(`🌐 Panel lancé sur le port ${PORT}`));
-  console.log('🚀 Tentative de connexion à Discord...');
-  await client.login(process.env.DISCORD_TOKEN);
+function requirePanelAuth(req, res, next) {
+  if (req.session && req.session.ok) return next();
+  return res.redirect("/login");
 }
-main().catch(e=>{ setError(e,'main'); process.exit(1); });
+
+function startWebServer() {
+  const app = express();
+
+  app.use(express.urlencoded({ extended: true }));
+  app.use(express.json());
+
+  app.use(session({
+    secret: process.env.SESSION_SECRET || "change-moi",
+    resave: false,
+    saveUninitialized: false
+  }));
+
+  app.get("/login", (req, res) => {
+    res.send(`
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <title>Connexion</title>
+  <style>
+    body { font-family: Arial; background:#0f172a; color:white; display:flex; height:100vh; align-items:center; justify-content:center; }
+    .box { background:#1e293b; padding:30px; border-radius:14px; width:360px; }
+    input, button { width:100%; padding:12px; margin-top:12px; border-radius:8px; border:0; }
+    button { background:#5865f2; color:white; font-weight:bold; cursor:pointer; }
+  </style>
+</head>
+<body>
+  <form class="box" method="POST" action="/login">
+    <h1>Panel Police Bot</h1>
+    <input type="password" name="code" placeholder="Code admin" required>
+    <button type="submit">Entrer</button>
+  </form>
+</body>
+</html>
+    `);
+  });
+
+  app.post("/login", (req, res) => {
+    if (req.body.code === process.env.ADMIN_CODE) {
+      req.session.ok = true;
+      return res.redirect("/");
+    }
+
+    return res.status(403).send("Code incorrect.");
+  });
+
+  app.get("/logout", (req, res) => {
+    req.session.destroy(() => res.redirect("/login"));
+  });
+
+  app.get("/", requirePanelAuth, (req, res) => {
+    const db = loadDb();
+    const overlayUrl = `${getPublicUrl(req)}/overlay/video?key=${db.video.overlayKey}`;
+
+    const topXp = Object.values(db.users)
+      .sort((a, b) => (b.weeklyXp || 0) - (a.weeklyXp || 0))
+      .slice(0, 10);
+
+    res.send(`
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <title>Police Bot Panel</title>
+  <style>
+    body { margin:0; background:#0f172a; color:#e5e7eb; font-family:Arial; }
+    main { max-width:1200px; margin:0 auto; padding:30px; }
+    .card { background:#1e293b; padding:20px; border-radius:14px; margin-bottom:20px; }
+    input, select, button, textarea { padding:10px; margin:5px 0; border-radius:8px; border:0; }
+    button { background:#5865f2; color:white; cursor:pointer; font-weight:bold; }
+    .danger { background:#dc2626; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:20px; }
+    code { background:#020617; padding:6px; border-radius:6px; word-break:break-all; display:block; }
+    table { width:100%; border-collapse:collapse; }
+    td, th { border-bottom:1px solid #334155; padding:8px; text-align:left; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Police Bot Panel</h1>
+  <p><a href="/logout" style="color:white">Déconnexion</a></p>
+
+  <div class="card">
+    <h2>URL Overlay OBS</h2>
+    <code>${safeHtml(overlayUrl)}</code>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Vidéo OBS/Twitch</h2>
+      <form method="POST" action="/panel/video/settings">
+        <label>
+          <input type="checkbox" name="enabled" ${db.video.enabled ? "checked" : ""}>
+          Activer /video
+        </label><br>
+        <label>
+          <input type="checkbox" name="adminsCanUse" ${db.video.adminsCanUse ? "checked" : ""}>
+          Admins peuvent utiliser /video
+        </label><br>
+        <input name="durationSeconds" type="number" value="${db.video.durationSeconds}" placeholder="Durée secondes">
+        <input name="allowedDomains" value="${safeHtml(db.video.allowedDomains.join(","))}" placeholder="Domaines autorisés">
+        <button>Enregistrer</button>
+      </form>
+
+      <form method="POST" action="/panel/video/send">
+        <input name="url" placeholder="Lien vidéo">
+        <button>Envoyer vidéo</button>
+      </form>
+
+      <form method="POST" action="/panel/video/clear">
+        <button class="danger">Effacer vidéo</button>
+      </form>
+
+      <form method="POST" action="/panel/video/newkey">
+        <button>Nouvelle clé overlay</button>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2>Triggers</h2>
+      <form method="POST" action="/panel/triggers/add">
+        <input name="word" placeholder="Mot trigger" required>
+        <select name="action">
+          <option value="alert">Prévenir</option>
+          <option value="delete">Supprimer</option>
+          <option value="warn">Warn</option>
+          <option value="timeout_5m">Timeout 5 min</option>
+          <option value="timeout_1h">Timeout 1 h</option>
+        </select>
+        <input name="limit" type="number" value="1" min="1">
+        <button>Ajouter</button>
+      </form>
+
+      ${db.triggers.map(t => `
+        <form method="POST" action="/panel/triggers/remove" style="margin-top:8px">
+          <input type="hidden" name="id" value="${safeHtml(t.id)}">
+          <b>${safeHtml(t.word)}</b> — ${safeHtml(t.action)} — limite ${safeHtml(t.limit)}
+          <button class="danger">Supprimer</button>
+        </form>
+      `).join("") || "<p>Aucun trigger.</p>"}
+    </div>
+
+    <div class="card">
+      <h2>Actus VALORANT</h2>
+      <form method="POST" action="/panel/valo/settings">
+        <label>
+          <input type="checkbox" name="enabled" ${db.valorant.enabled ? "checked" : ""}>
+          Activer
+        </label><br>
+        <input name="channelId" value="${safeHtml(db.valorant.channelId || "")}" placeholder="ID salon Discord">
+        <input name="sourceUrl" value="${safeHtml(db.valorant.sourceUrl)}">
+        <button>Enregistrer</button>
+      </form>
+      <form method="POST" action="/panel/valo/test">
+        <button>Tester annonce</button>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2>XP</h2>
+      <form method="POST" action="/panel/xp/channel">
+        <input name="channelId" value="${safeHtml(db.settings.xpChannelId || "")}" placeholder="ID salon annonce XP">
+        <button>Enregistrer salon XP</button>
+      </form>
+      <form method="POST" action="/panel/xp/weekly-reset">
+        <button class="danger">Reset semaine maintenant</button>
+      </form>
+      <form method="POST" action="/panel/xp/monthly-announce">
+        <button>Annoncer top mensuel</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Leaderboard semaine</h2>
+    <table>
+      <tr><th>#</th><th>Pseudo</th><th>XP semaine</th><th>Messages</th><th>Vocal</th></tr>
+      ${topXp.map((u, i) => `
+        <tr>
+          <td>${i + 1}</td>
+          <td>${safeHtml(u.username)}</td>
+          <td>${Math.floor(u.weeklyXp || 0)}</td>
+          <td>${u.weeklyMessages || 0}</td>
+          <td>${formatMs(u.weeklyVoiceMs || 0)}</td>
+        </tr>
+      `).join("")}
+    </table>
+  </div>
+</main>
+</body>
+</html>
+    `);
+  });
+
+  app.post("/panel/video/settings", requirePanelAuth, (req, res) => {
+    const db = loadDb();
+
+    db.video.enabled = req.body.enabled === "on";
+    db.video.adminsCanUse = req.body.adminsCanUse === "on";
+    db.video.durationSeconds = Number(req.body.durationSeconds) || 120;
+    db.video.allowedDomains = String(req.body.allowedDomains || "youtube.com,youtu.be,twitch.tv")
+      .split(",")
+      .map(x => x.trim().replace(/^www\./, "").toLowerCase())
+      .filter(Boolean);
+
+    saveDb(db);
+    res.redirect("/");
+  });
+
+  app.post("/panel/video/send", requirePanelAuth, (req, res) => {
+    const db = loadDb();
+    const url = req.body.url;
+
+    db.video.current = {
+      id: crypto.randomBytes(8).toString("hex"),
+      url,
+      embedUrl: toEmbedUrl(url),
+      author: "panel",
+      createdAt: Date.now(),
+      expiresAt: Date.now() + (db.video.durationSeconds || 120) * 1000
+    };
+
+    saveDb(db);
+    res.redirect("/");
+  });
+
+  app.post("/panel/video/clear", requirePanelAuth, (req, res) => {
+    const db = loadDb();
+    db.video.current = null;
+    saveDb(db);
+    res.redirect("/");
+  });
+
+  app.post("/panel/video/newkey", requirePanelAuth, (req, res) => {
+    const db = loadDb();
+    db.video.overlayKey = crypto.randomBytes(16).toString("hex");
+    saveDb(db);
+    res.redirect("/");
+  });
+
+  app.post("/panel/triggers/add", requirePanelAuth, (req, res) => {
+    const db = loadDb();
+
+    db.triggers.push({
+      id: `trg_${Date.now()}`,
+      word: req.body.word,
+      action: req.body.action,
+      limit: Number(req.body.limit) || 1,
+      enabled: true
+    });
+
+    saveDb(db);
+    res.redirect("/");
+  });
+
+  app.post("/panel/triggers/remove", requirePanelAuth, (req, res) => {
+    const db = loadDb();
+    db.triggers = db.triggers.filter(t => t.id !== req.body.id);
+    saveDb(db);
+    res.redirect("/");
+  });
+
+  app.post("/panel/valo/settings", requirePanelAuth, (req, res) => {
+    const db = loadDb();
+
+    db.valorant.enabled = req.body.enabled === "on";
+    db.valorant.channelId = req.body.channelId || null;
+    db.valorant.sourceUrl = req.body.sourceUrl || "https://playvalorant.com/fr-fr/news/";
+
+    saveDb(db);
+    res.redirect("/");
+  });
+
+  app.post("/panel/valo/test", requirePanelAuth, async (req, res) => {
+    await postValorantNews(true).catch(error => {
+      logEvent("PANEL_VALO_TEST_ERROR", { error: error.message });
+    });
+
+    res.redirect("/");
+  });
+
+  app.post("/panel/xp/channel", requirePanelAuth, (req, res) => {
+    const db = loadDb();
+    db.settings.xpChannelId = req.body.channelId || null;
+    saveDb(db);
+    res.redirect("/");
+  });
+
+  app.post("/panel/xp/weekly-reset", requirePanelAuth, (req, res) => {
+    resetWeeklyLeaderboard();
+    res.redirect("/");
+  });
+
+  app.post("/panel/xp/monthly-announce", requirePanelAuth, async (req, res) => {
+    await announceMonthlyTop();
+    res.redirect("/");
+  });
+
+  app.get("/api/video/current", (req, res) => {
+    const db = loadDb();
+
+    if (!db.video || !db.video.current) {
+      return res.json({
+        id: null,
+        url: null,
+        embedUrl: null
+      });
+    }
+
+    const current = db.video.current;
+
+    if (current.expiresAt && Date.now() > current.expiresAt) {
+      db.video.current = null;
+      saveDb(db);
+
+      return res.json({
+        id: null,
+        url: null,
+        embedUrl: null
+      });
+    }
+
+    return res.json({
+      id: current.id,
+      url: current.url,
+      embedUrl: current.embedUrl || current.url,
+      author: current.author || null,
+      createdAt: current.createdAt || null
+    });
+  });
+
+  app.get("/overlay/video", (req, res) => {
+    const db = loadDb();
+
+    const key = req.query.key;
+
+    if (db.video.overlayKey && key !== db.video.overlayKey) {
+      return res.status(403).send("Clé overlay invalide.");
+    }
+
+    res.send(`
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <title>Overlay vidéo</title>
+  <style>
+    html,
+    body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: transparent;
+      overflow: hidden;
+    }
+
+    #videoFrame {
+      width: 100vw;
+      height: 100vh;
+      border: none;
+      display: none;
+      background: transparent;
+    }
+
+    #empty {
+      width: 100vw;
+      height: 100vh;
+      display: none;
+      background: transparent;
+    }
+  </style>
+</head>
+<body>
+  <iframe
+    id="videoFrame"
+    allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+    allowfullscreen
+  ></iframe>
+
+  <div id="empty"></div>
+
+  <script>
+    const iframe = document.getElementById("videoFrame");
+    const empty = document.getElementById("empty");
+
+    let currentVideoId = null;
+
+    async function checkVideo() {
+      try {
+        const response = await fetch("/api/video/current");
+        const data = await response.json();
+
+        if (!data || !data.url || !data.id) {
+          if (currentVideoId !== null) {
+            currentVideoId = null;
+            iframe.src = "";
+            iframe.style.display = "none";
+            empty.style.display = "block";
+          }
+
+          return;
+        }
+
+        /*
+          CORRECTION IMPORTANTE :
+          On change iframe.src seulement si l'ID de vidéo change.
+          Donc l'overlay peut vérifier toutes les 2 secondes
+          sans reset la vidéo en cours.
+        */
+        if (data.id !== currentVideoId) {
+          currentVideoId = data.id;
+          iframe.src = data.embedUrl || data.url;
+          iframe.style.display = "block";
+          empty.style.display = "none";
+        }
+      } catch (error) {
+        console.error("Erreur overlay vidéo :", error);
+      }
+    }
+
+    checkVideo();
+    setInterval(checkVideo, 2000);
+  </script>
+</body>
+</html>
+    `);
+  });
+
+  const PORT = process.env.PORT || 3000;
+
+  app.listen(PORT, () => {
+    console.log(`🌐 Panel web lancé sur le port ${PORT}`);
+  });
+}
+
+client.on("error", error => {
+  logEvent("DISCORD_CLIENT_ERROR", {
+    error: error.message,
+    stack: error.stack
+  });
+});
+
+client.on("shardError", error => {
+  logEvent("DISCORD_SHARD_ERROR", {
+    error: error.message,
+    stack: error.stack
+  });
+});
+
+(async () => {
+  try {
+    if (process.argv.includes("--register-only")) {
+      await registerCommands();
+      process.exit(0);
+    }
+
+    await registerCommands();
+
+    console.log("🚀 Tentative de connexion à Discord...");
+    await client.login(process.env.DISCORD_TOKEN);
+  } catch (error) {
+    console.error("❌ ERREUR START :", error);
+
+    logEvent("START_FAILED", {
+      error: error.message,
+      stack: error.stack
+    });
+
+    process.exit(1);
+  }
+})();
