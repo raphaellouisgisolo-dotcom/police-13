@@ -1,16 +1,17 @@
 {
-  "name": "police-bot-overlay-site-final",
+  "name": "police-bot-save-valo",
   "version": "1.0.0",
-  "description": "Bot Discord moderation XP VALORANT video overlay panel code admin Railway",
+  "description": "Bot Discord XP, triggers, overlay video, annonces VALORANT jeu uniquement, panel web par code, Railway ready.",
   "main": "index.js",
   "type": "commonjs",
   "scripts": {
     "start": "node index.js",
     "commands": "node index.js --register-only"
   },
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "dependencies": {
-    "@discordjs/builders": "^1.9.0",
     "axios": "^1.7.9",
     "cheerio": "^1.0.0",
     "discord.js": "^14.18.0",
